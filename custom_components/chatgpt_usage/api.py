@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -164,8 +165,14 @@ def credentials_from_token_response(
 class OpenAIAuthClient:
     """Device OAuth and read-only OpenAI API operations."""
 
-    def __init__(self, session: aiohttp.ClientSession) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        on_refresh: Callable[[OpenAICredentials, OpenAICredentials], None] | None = None,
+    ) -> None:
         self.session = session
+        self._on_refresh = on_refresh
 
     async def async_request_device_code(self) -> DeviceCode:
         try:
@@ -268,7 +275,10 @@ class OpenAIAuthClient:
             raise
         except (aiohttp.ClientError, TimeoutError) as err:
             raise ProviderConnectionError("Could not refresh OpenAI credentials") from err
-        return credentials_from_token_response(payload, credentials)
+        refreshed = credentials_from_token_response(payload, credentials)
+        if self._on_refresh is not None and refreshed != credentials:
+            self._on_refresh(credentials, refreshed)
+        return refreshed
 
     async def async_get_usage(
         self, credentials: OpenAICredentials
@@ -324,6 +334,8 @@ class OpenAIAuthClient:
                     payload = await response.json(content_type=None)
                 except (aiohttp.ContentTypeError, json.JSONDecodeError, UnicodeDecodeError):
                     payload = None
+                if status == 429:
+                    raise ProviderRateLimited(_retry_after_seconds(response))
                 return status, payload
         except (aiohttp.ClientError, TimeoutError) as err:
             raise ProviderConnectionError("Could not connect to OpenAI usage service") from err
@@ -345,16 +357,25 @@ class RemoteOpenAIProvider:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
-        self.client = OpenAIAuthClient(aiohttp_client.async_get_clientsession(hass))
+        self.client = OpenAIAuthClient(
+            aiohttp_client.async_get_clientsession(hass), on_refresh=self._save_refresh
+        )
+
+    def _save_refresh(self, previous: OpenAICredentials, refreshed: OpenAICredentials) -> None:
+        """Commit a rotated session before any further network requests."""
+        if credentials_from_entry(self.entry) != previous:
+            raise ProviderError("Account configuration changed during refresh")
+        if refreshed.account_id != previous.account_id or (
+            previous.user_id and refreshed.user_id != previous.user_id
+        ):
+            raise ProviderAuthError("The refreshed account does not match this entry")
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, **credentials_to_entry_data(refreshed)},
+        )
 
     async def async_get_usage(self) -> ChatGPTUsageData:
-        current = credentials_from_entry(self.entry)
-        data, refreshed = await self.client.async_get_usage(current)
-        if refreshed != current:
-            self.hass.config_entries.async_update_entry(
-                self.entry,
-                data={**self.entry.data, **credentials_to_entry_data(refreshed)},
-            )
+        data, _ = await self.client.async_get_usage(credentials_from_entry(self.entry))
         return data
 
     async def async_close(self) -> None:
